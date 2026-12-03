@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+app/build/
+*.iml
+local.properties
+
+# Подписи и секреты — НИКОГДА не коммитить
+keystore.properties
+*.jks
+*.keystore
+release.jks
+
+# OS / IDE
+.DS_Store
+.idea/
+captures/
+
+# .bak
+*.bak
+*.bak.*
