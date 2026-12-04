@@ -5,10 +5,30 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Локальные подписи — файл keystore.properties НЕ коммитим в git
+// Подписи релиза — keystore.properties НЕ коммитим в git
 val keystoreProps = Properties().apply {
     val f = rootProject.file("keystore.properties")
     if (f.exists()) f.inputStream().use { load(it) }
+}
+
+// local.properties — стандартное место для MAPTILER_KEY (обычно в .gitignore)
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+// Приоритет: env → local.properties → gradle.properties → ""
+val envKey   = System.getenv("MAPTILER_KEY")
+val localKey = localProps.getProperty("MAPTILER_KEY")
+val propKey  = project.findProperty("MAPTILER_KEY") as String?
+
+val resolvedMapTilerKey: String = envKey ?: localKey ?: propKey ?: ""
+
+val keySource: String = when {
+    envKey != null   -> "env"
+    localKey != null -> "local.properties"
+    propKey != null  -> "gradle.properties"
+    else             -> "NONE"
 }
 
 android {
@@ -20,14 +40,16 @@ android {
         minSdk = 26
         targetSdk = 36
 
-        // Переопределяется через -PversionName=1.2.3 -PversionCode=42 при CI-сборке
         val vName = (project.findProperty("versionName") as String?) ?: "1.1"
         val vCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
         versionCode = vCode
         versionName = vName
 
-        val maptilerKey = (project.findProperty("MAPTILER_KEY") as String?) ?: ""
-        buildConfigField("String", "MAPTILER_KEY", "\"$maptilerKey\"")
+        val escaped = resolvedMapTilerKey
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        buildConfigField("String", "MAPTILER_KEY", "\"$escaped\"")
+        buildConfigField("String", "DEBUG_KEYS_SOURCE", "\"$keySource\"")
     }
 
     signingConfigs {
@@ -49,7 +71,6 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Применяем подпись только если keystore задан (иначе APK соберётся без подписи)
             val rel = signingConfigs.getByName("release")
             if (rel.storeFile != null) signingConfig = rel
         }

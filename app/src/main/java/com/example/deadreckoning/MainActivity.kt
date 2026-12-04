@@ -7,13 +7,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -47,9 +45,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mapView: MapView
     private lateinit var statusView: TextView
     private lateinit var hudView: TextView
-    private lateinit var deadReckoning: DeadReckoning
-    private lateinit var locationManager: LocationManager
-    private lateinit var gpxWriter: GpxTrackWriter
+    private lateinit var actionBtn: Button
+    private lateinit var compassView: CompassView
 
     private var mapLibreMap: MapLibreMap? = null
     private var anchorSource: GeoJsonSource? = null
@@ -58,109 +55,120 @@ class MainActivity : AppCompatActivity() {
     private var velocitySource: GeoJsonSource? = null
     private var headingLayer: SymbolLayer? = null
     private var styleReady = false
+    private var firstAnchorFit = true
 
-    private var hasAnchor = false
-    private var hasGpsFix = false
-    private var lastGpsFixMs = 0L
-    private var isUiVisible = false
-
-    private val history = mutableListOf<Pair<Double, Double>>()
-    private var lastTrackAddMs = 0L
     private var lastHeading = 0.0
+    private var lastRenderedHistorySize = -1
+    private var lastRenderedAnchor = false
 
     private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("deadreckoning", MODE_PRIVATE) }
 
     private val styleUrl: String
         get() = "https://api.maptiler.com/maps/streets-v2/style.json?key=${BuildConfig.MAPTILER_KEY}"
 
-    private val locationListener = object : LocationListener {
-        override fun onLocationChanged(location: Location) = handleGps(location)
-    }
-
     private val updateRunnable = object : Runnable {
         override fun run() {
-            if (hasAnchor) {
-                val (lat, lon) = deadReckoning.getPosition()
-                val (vE, vN) = deadReckoning.getVelocity()
-                val (aE, aN) = deadReckoning.getAcceleration()
-                val (dE, dN) = deadReckoning.getOffset()
+            val snap = TrackingState.snapshot()
 
-                // --- GPX-запись: всегда (в фоне тоже), только при сдвиге ≥5 м ---
-                gpxWriter.appendIfMoved(lat, lon)
+            actionBtn.text = if (snap.isRunning) "Стоп" else "Старт"
+            compassView.setHeading(snap.compassAzimuth.toFloat())
 
-                val speed   = hypot(vE, vN)
-                val accMag  = hypot(aE, aN)
-                val rate    = deadReckoning.getSampleRateHz()
-
-                val heading = if (speed > 0.05)
-                    (Math.toDegrees(atan2(vE, vN)) + 360.0) % 360.0
-                else lastHeading
-                if (speed > 0.05) lastHeading = heading
-
-                val now = System.currentTimeMillis()
-
-                // --- Трек на карте (только для UI) ---
-                if (now - lastTrackAddMs > 500) {
-                    history.add(lat to lon)
-                    if (history.size > 2000) history.removeAt(0)
-                    lastTrackAddMs = now
-                }
-
-                if (isUiVisible) {
-                    currentSource?.setGeoJson(Feature.fromGeometry(Point.fromLngLat(lon, lat)))
-
-                    headingLayer?.setProperties(
-                        PropertyFactory.iconRotate(heading.toFloat()),
-                        PropertyFactory.iconOpacity(if (speed > 0.15) 1.0f else 0.35f)
-                    )
-
-                    if (speed > 0.1) {
-                        val scale = 3.0
-                        val dLat = vN * scale / 111_320.0
-                        val dLon = vE * scale / (111_320.0 * cos(Math.toRadians(lat)))
-                        velocitySource?.setGeoJson(
-                            LineString.fromLngLats(listOf(
-                                Point.fromLngLat(lon, lat),
-                                Point.fromLngLat(lon + dLon, lat + dLat)
-                            ))
-                        )
-                    } else {
-                        velocitySource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
-                    }
-
-                    if (history.size >= 2) {
-                        val coords = history.map { (hLat, hLon) -> Point.fromLngLat(hLon, hLat) }
-                        trackSource?.setGeoJson(LineString.fromLngLats(coords))
-                    }
-
-                    hudView.text = buildString {
-                        append("v = %.2f м/с\n".format(speed))
-                        append("θ = %3.0f° %s\n".format(heading, cardinal(heading)))
-                        append("a = %.2f м/с²\n".format(accMag))
-                        append("f = %.0f Гц\n".format(rate))
-                        append("ΔE = %+.1f м\n".format(dE))
-                        append("ΔN = %+.1f м".format(dN))
-                    }
-
-                    val ageSec = if (hasGpsFix) (now - lastGpsFixMs) / 1000L else -1L
-                    val gpsText = when {
-                        !hasGpsFix  -> "GPS: нет данных"
-                        ageSec <  5 -> "GPS: активен (${ageSec} с)"
-                        ageSec < 30 -> "GPS: устарел (${ageSec} с) → ИНЕРЦИАЛЬНО"
-                        else        -> "GPS: потерян → ИНЕРЦИАЛЬНО"
-                    }
-                    statusView.text = buildString {
-                        append(gpsText)
-                        append(" • GPX ").append(gpxWriter.pointCount).append(" т.\n")
-                        append(String.format(Locale.US, "%.6f, %.6f", lat, lon)).append('\n')
-                        append(gpxWriter.fileName)
-                    }
-                }
-            } else if (isUiVisible && styleReady) {
-                statusView.text = "GPS: ожидание\nДолгое нажатие на карту — установить старт\n" +
-                        "Файл: ${gpxWriter.fileName}"
+            if (!snap.isRunning) {
                 hudView.text = "—"
+                statusView.text = buildString {
+                    append("Сервис остановлен.\n")
+                    append("Нажмите «Старт», чтобы начать новую сессию.\n")
+                    if (snap.gpxFileName.isNotEmpty())
+                        append("Последний файл: ").append(snap.gpxDisplayPath)
+                }
+                clearMap()
+                handler.postDelayed(this, 500)
+                return
             }
+
+            if (!snap.hasAnchor) {
+                hudView.text = "—"
+                statusView.text = "Сервис работает • ожидание GPS…\n" +
+                        "Файл: ${snap.gpxFileName}"
+                handler.postDelayed(this, 300)
+                return
+            }
+
+            val speed  = hypot(snap.vEast, snap.vNorth)
+            val accMag = hypot(snap.aEast, snap.aNorth)
+
+            val heading = if (speed > 0.05)
+                (Math.toDegrees(atan2(snap.vEast, snap.vNorth)) + 360.0) % 360.0
+            else lastHeading
+            if (speed > 0.05) lastHeading = heading
+
+            if (!lastRenderedAnchor) {
+                lastRenderedAnchor = true
+                anchorSource?.setGeoJson(
+                    Feature.fromGeometry(Point.fromLngLat(snap.lon, snap.lat))
+                )
+                if (firstAnchorFit) {
+                    firstAnchorFit = false
+                    mapLibreMap?.animateCamera(
+                        CameraUpdateFactory.newLatLngZoom(LatLng(snap.lat, snap.lon), 18.0)
+                    )
+                }
+            }
+
+            currentSource?.setGeoJson(Feature.fromGeometry(Point.fromLngLat(snap.lon, snap.lat)))
+            headingLayer?.setProperties(
+                PropertyFactory.iconRotate(heading.toFloat()),
+                PropertyFactory.iconOpacity(if (speed > 0.15) 1.0f else 0.35f)
+            )
+
+            if (speed > 0.1) {
+                val scale = 3.0
+                val dLat = snap.vNorth * scale / 111_320.0
+                val dLon = snap.vEast * scale / (111_320.0 * cos(Math.toRadians(snap.lat)))
+                velocitySource?.setGeoJson(
+                    LineString.fromLngLats(listOf(
+                        Point.fromLngLat(snap.lon, snap.lat),
+                        Point.fromLngLat(snap.lon + dLon, snap.lat + dLat)
+                    ))
+                )
+            } else {
+                velocitySource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+            }
+
+            if (snap.trackSize != lastRenderedHistorySize) {
+                lastRenderedHistorySize = snap.trackSize
+                val pts = TrackingState.historySnapshot()
+                if (pts.size >= 2) {
+                    val coords = pts.map { (hLat, hLon) -> Point.fromLngLat(hLon, hLat) }
+                    trackSource?.setGeoJson(LineString.fromLngLats(coords))
+                }
+            }
+
+            hudView.text = buildString {
+                append("v = %.2f м/с\n".format(speed))
+                append("θ = %3.0f° %s\n".format(heading, cardinal(heading)))
+                append("a = %.2f м/с²\n".format(accMag))
+                append("f = %.0f Гц\n".format(snap.rateHz))
+                append("ΔE = %+.1f м\n".format(snap.dEast))
+                append("ΔN = %+.1f м".format(snap.dNorth))
+            }
+
+            val now = System.currentTimeMillis()
+            val ageSec = if (snap.hasGpsFix) (now - snap.lastGpsFixMs) / 1000L else -1L
+            val gpsText = when {
+                !snap.hasGpsFix  -> "GPS: нет данных"
+                ageSec <  5 -> "GPS: активен (${ageSec} с)"
+                ageSec < 30 -> "GPS: устарел (${ageSec} с) → ИНЕРЦИАЛЬНО"
+                else        -> "GPS: потерян → ИНЕРЦИАЛЬНО"
+            }
+            statusView.text = buildString {
+                append(gpsText)
+                append(" • GPX ").append(snap.gpxPointCount).append(" т.\n")
+                append(String.format(Locale.US, "%.6f, %.6f", snap.lat, snap.lon)).append('\n')
+                append(snap.gpxFileName)
+            }
+
             handler.postDelayed(this, 200)
         }
     }
@@ -168,25 +176,20 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
         MapLibre.getInstance(this)
 
         setContentView(R.layout.activity_main)
         mapView = findViewById(R.id.map)
         statusView = findViewById(R.id.status)
         hudView = findViewById(R.id.hud)
+        actionBtn = findViewById(R.id.actionBtn)
+        compassView = findViewById(R.id.compass)
 
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.root)) { v, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
         }
-
-        deadReckoning = DeadReckoning(this)
-        locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
-
-        // Новый GPX-файл на каждый запуск
-        gpxWriter = GpxTrackWriter(this).also { it.initSession() }
 
         mapView.onCreate(savedInstanceState)
 
@@ -197,11 +200,55 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        actionBtn.setOnClickListener {
+            if (TrackingState.isRunning) {
+                userStop()
+            } else {
+                userStart()
+            }
+        }
+
         setupMap()
-        requestLocationPermissions()
-        requestNotificationPermission()
+        ensurePermissionsThenAutostart()
+    }
+
+    private fun ensurePermissionsThenAutostart() {
+        val perms = arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), RC_LOC)
+            return
+        }
+        requestNotificationPermissionIfNeeded()
         requestStoragePermissionIfNeeded()
-        handler.post(updateRunnable)
+        if (!TrackingState.isRunning && !prefs.getBoolean(KEY_USER_STOPPED, false)) {
+            TrackingService.start(this)
+        }
+    }
+
+    private fun userStart() {
+        prefs.edit().putBoolean(KEY_USER_STOPPED, false).apply()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this,
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION), RC_LOC)
+            return
+        }
+        requestNotificationPermissionIfNeeded()
+        requestStoragePermissionIfNeeded()
+        TrackingService.start(this)
+    }
+
+    private fun userStop() {
+        prefs.edit().putBoolean(KEY_USER_STOPPED, true).apply()
+        TrackingService.stop(this)
+        Toast.makeText(this, "Трек остановлен, файл сохранён", Toast.LENGTH_SHORT).show()
     }
 
     private fun setupMap() {
@@ -209,20 +256,25 @@ class MainActivity : AppCompatActivity() {
             mapLibreMap = map
 
             map.addOnMapLongClickListener { latLng ->
-                setAnchorManually(latLng.latitude, latLng.longitude)
-                Toast.makeText(
-                    this@MainActivity,
-                    "Старт: " + String.format(Locale.US, "%.6f, %.6f",
-                        latLng.latitude, latLng.longitude),
-                    Toast.LENGTH_SHORT
-                ).show()
+                if (TrackingState.isRunning) {
+                    val dr = TrackingState.deadReckoning
+                    if (dr != null) {
+                        dr.setAnchor(latLng.latitude, latLng.longitude)
+                        TrackingState.onAnchor(latLng.latitude, latLng.longitude)
+                        lastRenderedAnchor = false
+                        lastRenderedHistorySize = -1
+                        Toast.makeText(this@MainActivity,
+                            "Якорь: " + String.format(Locale.US, "%.6f, %.6f",
+                                latLng.latitude, latLng.longitude),
+                            Toast.LENGTH_SHORT).show()
+                    }
+                }
                 true
             }
 
             map.setStyle(Style.Builder().fromUri(styleUrl)) { style ->
                 setupLayers(style)
                 styleReady = true
-                map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(0.0, 0.0), 2.0))
             }
         }
     }
@@ -277,18 +329,26 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun clearMap() {
+        anchorSource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        currentSource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        trackSource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        velocitySource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
+        headingLayer?.setProperties(PropertyFactory.iconOpacity(0.0f))
+        lastRenderedAnchor = false
+        lastRenderedHistorySize = -1
+        firstAnchorFit = true
+    }
+
     private fun createArrowBitmap(): Bitmap {
         val size = 96
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FF5722")
-            style = Paint.Style.FILL
+            color = Color.parseColor("#FF5722"); style = Paint.Style.FILL
         }
         val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.STROKE
-            strokeWidth = 4f
+            color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 4f
         }
         val path = Path().apply {
             moveTo(size / 2f, 6f)
@@ -302,56 +362,7 @@ class MainActivity : AppCompatActivity() {
         return bmp
     }
 
-    private fun setAnchorManually(lat: Double, lon: Double) {
-        deadReckoning.setAnchor(lat, lon)
-        hasAnchor = true
-        lastHeading = 0.0
-        history.clear()
-        history.add(lat to lon)
-        lastTrackAddMs = System.currentTimeMillis()
-
-        // Force-append: якорь пишем всегда (как «известную реальную точку»)
-        gpxWriter.appendIfMoved(lat, lon, minMeters = 0.0)
-
-        val point = Feature.fromGeometry(Point.fromLngLat(lon, lat))
-        anchorSource?.setGeoJson(point)
-        currentSource?.setGeoJson(point)
-        trackSource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
-        velocitySource?.setGeoJson(FeatureCollection.fromFeatures(emptyList()))
-        headingLayer?.setProperties(PropertyFactory.iconOpacity(0.0f))
-    }
-
-    private fun handleGps(loc: Location) {
-        hasGpsFix = true
-        lastGpsFixMs = System.currentTimeMillis()
-
-        if (!hasAnchor) {
-            setAnchorManually(loc.latitude, loc.longitude)
-            mapLibreMap?.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(loc.latitude, loc.longitude), 18.0)
-            )
-        } else {
-            deadReckoning.correct(loc.latitude, loc.longitude, 0.7)
-        }
-    }
-
-    private fun requestLocationPermissions() {
-        val perms = arrayOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        )
-        val missing = perms.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isEmpty()) {
-            startLocationTracking()
-            TrackingService.start(this)
-        } else {
-            ActivityCompat.requestPermissions(this, missing.toTypedArray(), RC_LOC)
-        }
-    }
-
-    private fun requestNotificationPermission() {
+    private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED) {
@@ -376,40 +387,31 @@ class MainActivity : AppCompatActivity() {
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == RC_LOC) {
-            if (grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                startLocationTracking()
-                TrackingService.start(this)
-            } else {
-                Toast.makeText(this,
-                    "GPS недоступен — работает только инерциальная навигация",
-                    Toast.LENGTH_LONG).show()
+        when (requestCode) {
+            RC_LOC -> {
+                val granted = permissions.indices.all {
+                    grantResults[it] == PackageManager.PERMISSION_GRANTED
+                }
+                if (granted) {
+                    requestNotificationPermissionIfNeeded()
+                    requestStoragePermissionIfNeeded()
+                    if (!TrackingState.isRunning && !prefs.getBoolean(KEY_USER_STOPPED, false)) {
+                        TrackingService.start(this)
+                    }
+                } else {
+                    Toast.makeText(this,
+                        "Без GPS инерциальная навигация не сможет стартовать",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
+            RC_STORAGE -> {
+                if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(this,
+                        "Без разрешения на запись GPX не сохранится (API<29)",
+                        Toast.LENGTH_LONG).show()
+                }
             }
         }
-    }
-
-    private fun startLocationTracking() {
-        if (ContextCompat.checkSelfPermission(
-                this, Manifest.permission.ACCESS_FINE_LOCATION
-            ) != PackageManager.PERMISSION_GRANTED
-        ) return
-
-        try {
-            locationManager.requestLocationUpdates(
-                LocationManager.GPS_PROVIDER, 2000L, 1f,
-                locationListener, Looper.getMainLooper())
-        } catch (_: SecurityException) {}
-        try {
-            locationManager.requestLocationUpdates(
-                LocationManager.NETWORK_PROVIDER, 5000L, 5f,
-                locationListener, Looper.getMainLooper())
-        } catch (_: SecurityException) {}
-
-        val last = try {
-            locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        } catch (_: SecurityException) { null }
-        last?.let { handleGps(it) }
     }
 
     private fun cardinal(deg: Double): String {
@@ -417,19 +419,17 @@ class MainActivity : AppCompatActivity() {
         return dirs[(((deg + 22.5) % 360.0) / 45.0).toInt()]
     }
 
-    override fun onStart()    { super.onStart();    mapView.onStart() }
+    override fun onStart()   { super.onStart();   mapView.onStart() }
 
     override fun onResume() {
         super.onResume()
-        isUiVisible = true
         mapView.onResume()
-        deadReckoning.start()
+        handler.post(updateRunnable)
     }
 
     override fun onPause() {
-        isUiVisible = false
+        handler.removeCallbacks(updateRunnable)
         mapView.onPause()
-        // deadReckoning.stop() не вызываем — датчики работают в фоне
         super.onPause()
     }
 
@@ -442,11 +442,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        mapView.onDestroy()
         handler.removeCallbacks(updateRunnable)
-        deadReckoning.stop()
-        try { locationManager.removeUpdates(locationListener) } catch (_: Exception) {}
-        TrackingService.stop(this)
+        mapView.onDestroy()
         super.onDestroy()
     }
 
@@ -454,5 +451,6 @@ class MainActivity : AppCompatActivity() {
         private const val RC_LOC = 100
         private const val RC_NOTIF = 101
         private const val RC_STORAGE = 102
+        private const val KEY_USER_STOPPED = "user_stopped"
     }
 }

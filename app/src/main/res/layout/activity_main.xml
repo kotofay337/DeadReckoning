@@ -9,7 +9,13 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- HUD: телеметрия в правом верхнем углу -->
+    <com.example.deadreckoning.CompassView
+        android:id="@+id/compass"
+        android:layout_width="140dp"
+        android:layout_height="140dp"
+        android:layout_gravity="top|start"
+        android:layout_margin="16dp" />
+
     <TextView
         android:id="@+id/hud"
         android:layout_width="wrap_content"
@@ -23,7 +29,15 @@
         android:fontFamily="monospace"
         android:text="—" />
 
-    <!-- Нижняя строка статуса -->
+    <Button
+        android:id="@+id/actionBtn"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="12dp"
+        android:layout_marginBottom="64dp"
+        android:text="Стоп" />
+
     <TextView
         android:id="@+id/status"
         android:layout_width="match_parent"
