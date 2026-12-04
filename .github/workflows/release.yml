@@ -4,10 +4,10 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:        # кнопка «Run workflow» в UI для ручного прогона
+  workflow_dispatch:
 
 permissions:
-  contents: write            # нужно для создания GitHub Release
+  contents: write
 
 jobs:
   build:
@@ -19,21 +19,56 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK platform 36
-        run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
-
-      - name: Setup Gradle (с кэшем)
+      - name: Setup Gradle (with cache)
         uses: gradle/actions/setup-gradle@v4
+
+      # Явное принятие лицензий + установка компонентов SDK.
+      # НЕ используем android-actions/setup-android@v3 — на новых раннерах
+      # он зависает на интерактивном принятии лицензий.
+      - name: Install Android SDK components
+        run: |
+          set -euo pipefail
+
+          # Ubuntu-раннеры кладут SDK сюда; на всякий случай ищем.
+          if [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            if [ -d /usr/local/lib/android/sdk ]; then
+              export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
+            elif [ -d "$HOME/Android/Sdk" ]; then
+              export ANDROID_SDK_ROOT="$HOME/Android/Sdk"
+            else
+              echo "Android SDK not found on runner"; exit 1
+            fi
+          fi
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+          # Ищем sdkmanager (порядок: latest → любые версии → PATH)
+          SDKMANAGER=""
+          for c in \
+            "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$ANDROID_SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
+            "$(command -v sdkmanager || true)"; do
+            if [ -x "$c" ]; then SDKMANAGER="$c"; break; fi
+          done
+          [ -n "$SDKMANAGER" ] || { echo "sdkmanager not found"; exit 1; }
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          # Тихая приёмка всех лицензий — никакого интерактива
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+
+          # Установка нужных версий (с флагом --verbose только при падении)
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools" 2>&1 | tail -n 20
+
+          # Дописываем в PATH, чтобы Gradle точно нашёл SDK
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
@@ -58,11 +93,12 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           MAPTILER_KEY: ${{ secrets.MAPTILER_KEY }}
         run: |
+          set -euo pipefail
           VERSION_ARG=""
           if [ -n "${{ steps.ver.outputs.version }}" ]; then
             VERSION_ARG="-PversionName=${{ steps.ver.outputs.version }} -PversionCode=${{ github.run_number }}"
           fi
-          ./gradlew assembleRelease --no-daemon \
+          ./gradlew assembleRelease --no-daemon --stacktrace \
             -PMAPTILER_KEY="$MAPTILER_KEY" \
             $VERSION_ARG
 
@@ -81,3 +117,4 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: false
+          
